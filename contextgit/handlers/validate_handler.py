@@ -334,12 +334,21 @@ class ValidateHandler(BaseHandler):
                 )
             )
 
-        # Phase 4: Check for orphans (nodes without upstream/downstream)
+        # Phase 4: Check for orphans using COMPUTED graph (not just declarations)
+        # Build reverse adjacency to find incoming edges (upstream connections)
+        reverse_adjacency: Dict[str, List[str]] = {}
+        for source, targets in adjacency.items():
+            for target in targets:
+                if target not in reverse_adjacency:
+                    reverse_adjacency[target] = []
+                reverse_adjacency[target].append(source)
+
         for node_id, (upstream, downstream) in node_metadata.items():
             file, line = node_ids[node_id]
 
-            # Warning if no upstream (unless it's a business requirement)
-            if not upstream:
+            # Check for upstream: either declared OR inferred (appears in another node's adjacency)
+            has_upstream = bool(upstream) or bool(reverse_adjacency.get(node_id, []))
+            if not has_upstream:
                 # We can't check node type here since we haven't built full nodes
                 # So we'll make this a warning for all nodes
                 issues.append(
@@ -353,8 +362,9 @@ class ValidateHandler(BaseHandler):
                     )
                 )
 
-            # Warning if no downstream (unless it's code or test)
-            if not downstream:
+            # Check for downstream: either declared OR inferred (has outgoing edges in adjacency)
+            has_downstream = bool(downstream) or bool(adjacency.get(node_id, []))
+            if not has_downstream:
                 issues.append(
                     ValidationIssue(
                         severity=IssueSeverity.WARNING,
