@@ -41,7 +41,10 @@ class Index:
                 self.nodes.values(), key=lambda n: n.id
             )],
             'links': [link.to_dict() for link in sorted(
-                self.links, key=lambda l: (l.from_id, l.to_id)
+                self.links,
+                key=lambda l: (
+                    l.from_id, l.to_id, l.relation_type.value, l.sync_status.value
+                )
             )],
         }
 

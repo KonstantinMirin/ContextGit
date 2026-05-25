@@ -37,9 +37,11 @@ Key Design Decisions:
    unchanged (unless --dry-run is used, in which case nothing is saved anyway).
 """
 
+import dataclasses
 import json
 from pathlib import Path
 from datetime import datetime, timezone
+from typing import Optional
 import typer
 
 from contextgit.handlers.base import BaseHandler
@@ -58,6 +60,20 @@ from contextgit.models.node import Node
 from contextgit.models.enums import NodeType, NodeStatus
 from contextgit.exceptions import InvalidMetadataError
 from contextgit.scanners import get_scanner, get_supported_extensions
+
+
+def _node_persisted_repr(node: Node) -> dict:
+    """Persisted representation of a node with the volatile timestamp removed.
+
+    Two nodes that serialize identically except for ``last_updated`` represent
+    the same content, so a rescan must not rewrite the timestamp (which would
+    churn the index on every no-op scan). Comparing ``to_dict()`` also
+    normalizes tag ordering, so re-scanning a file with the same tags in a
+    different order is correctly treated as unchanged.
+    """
+    d = node.to_dict()
+    d.pop('last_updated', None)
+    return d
 
 
 class ScanHandler(BaseHandler):
@@ -85,7 +101,8 @@ class ScanHandler(BaseHandler):
         recursive: bool = False,
         files: list[str] | None = None,
         dry_run: bool = False,
-        format: str = "text"
+        format: str = "text",
+        prune: bool | None = None,
     ) -> str:
         """
         Scan files for metadata and update index.
@@ -96,6 +113,10 @@ class ScanHandler(BaseHandler):
             files: List of specific files to scan (overrides path/recursive)
             dry_run: Don't save changes to index
             format: Output format (text or json)
+            prune: Remove nodes whose source file no longer exists. When None
+                (the default), pruning is enabled only for a full-tree
+                recursive scan and disabled for path/file-scoped scans, so a
+                narrow scan can never delete nodes outside its scope.
 
         Returns:
             Summary of scan results formatted according to format parameter
@@ -106,6 +127,17 @@ class ScanHandler(BaseHandler):
         """
         # Find repo root
         repo_root = self.find_repo_root()
+
+        # A full-tree scan covers the whole repo recursively (no explicit file
+        # list, recursive, and either no path or the repo root itself). Only a
+        # full-tree scan is safe to prune from by default: it has seen every
+        # file, so a node whose source file is absent is genuinely gone.
+        scanning_whole_repo = (
+            not files
+            and recursive
+            and (path is None or Path(path).resolve() == Path(repo_root).resolve())
+        )
+        effective_prune = scanning_whole_repo if prune is None else prune
 
         # Load config and index
         config_mgr = ConfigManager(self.fs, self.yaml, repo_root)
@@ -247,17 +279,22 @@ class ScanHandler(BaseHandler):
 
                     # Check if node exists
                     existing_node = index.nodes.get(node_id)
-                    if existing_node:
-                        # Check if checksum changed
-                        if existing_node.checksum != checksum:
-                            changed_nodes.add(node_id)
-                            nodes_updated.append(node_id)
-                        # Update node (even if checksum unchanged, other fields may have changed)
-                        index.nodes[node_id] = node
-                    else:
+                    if existing_node is None:
                         # New node
                         index.nodes[node_id] = node
                         nodes_added.append(node_id)
+                    elif _node_persisted_repr(node) == _node_persisted_repr(existing_node):
+                        # Nothing but the timestamp would change — keep the
+                        # existing node verbatim so a no-op rescan does not
+                        # rewrite last_updated (the main source of index churn).
+                        index.nodes[node_id] = existing_node
+                    else:
+                        # A real change occurred (content and/or metadata).
+                        # Keep the fresh timestamp on the rebuilt node.
+                        if existing_node.checksum != checksum:
+                            changed_nodes.add(node_id)
+                        nodes_updated.append(node_id)
+                        index.nodes[node_id] = node
 
                     # Store metadata for linking phase
                     metadata_map[node_id] = metadata
@@ -283,6 +320,28 @@ class ScanHandler(BaseHandler):
             index.nodes, metadata_map
         )
 
+        # build_links_from_metadata stamps every rebuilt link with a fresh
+        # last_checked and SyncStatus.OK. For edges that already existed and are
+        # otherwise identical, carry over the prior timestamp + sync_status so a
+        # no-op rescan does not churn every link line. update_sync_status (below)
+        # then bumps only the links whose endpoints actually changed.
+        existing_link_by_key = {
+            (l.from_id, l.to_id, l.relation_type): l for l in index.links
+        }
+        reconciled_links = []
+        for link in new_links:
+            prior = existing_link_by_key.get(
+                (link.from_id, link.to_id, link.relation_type)
+            )
+            if prior is not None:
+                link = dataclasses.replace(
+                    link,
+                    last_checked=prior.last_checked,
+                    sync_status=prior.sync_status,
+                )
+            reconciled_links.append(link)
+        new_links = reconciled_links
+
         # Get node IDs that were scanned
         scanned_node_ids = set(metadata_map.keys())
 
@@ -298,6 +357,27 @@ class ScanHandler(BaseHandler):
         # Update sync status for changed nodes
         linking_engine.update_sync_status(index, changed_nodes)
 
+        # Prune nodes whose source file no longer exists. Only done when
+        # effective_prune is set (full-tree scan by default, or explicit
+        # --prune). The criterion is file existence, never "was scanned", so
+        # nodes in unscanned-but-present files are never removed. Edges touching
+        # a pruned node are dropped to keep the graph consistent.
+        nodes_pruned = []
+        if effective_prune:
+            for node_id in list(index.nodes.keys()):
+                node_file = Path(index.nodes[node_id].file)
+                if not node_file.is_absolute():
+                    node_file = Path(repo_root) / node_file
+                if not node_file.exists():
+                    del index.nodes[node_id]
+                    nodes_pruned.append(node_id)
+            if nodes_pruned:
+                pruned_set = set(nodes_pruned)
+                index.links = [
+                    link for link in index.links
+                    if link.from_id not in pruned_set and link.to_id not in pruned_set
+                ]
+
         # Save index (unless dry run)
         if not dry_run:
             index_mgr.save_index(index)
@@ -307,6 +387,7 @@ class ScanHandler(BaseHandler):
             'files_scanned': len(files_to_scan),
             'nodes_added': len(nodes_added),
             'nodes_updated': len(nodes_updated),
+            'nodes_pruned': len(nodes_pruned),
             'errors': errors,
             'dry_run': dry_run,
         }
@@ -319,6 +400,8 @@ class ScanHandler(BaseHandler):
                 f"Added: {len(nodes_added)} nodes",
                 f"Updated: {len(nodes_updated)} nodes",
             ]
+            if nodes_pruned:
+                lines.append(f"Pruned: {len(nodes_pruned)} nodes (source file deleted)")
             if errors:
                 lines.append(f"Errors: {len(errors)}")
                 for error in errors[:5]:  # Show first 5 errors
@@ -345,6 +428,14 @@ def scan_command(
         False,
         "--dry-run",
         help="Don't save changes to index"
+    ),
+    prune: Optional[bool] = typer.Option(
+        None,
+        "--prune/--no-prune",
+        help="Remove index nodes whose source file no longer exists. "
+             "Default: on for a full-tree recursive scan, off for "
+             "path/file-scoped scans (so a narrow scan never deletes "
+             "out-of-scope nodes)."
     ),
     format: str = typer.Option(
         "text",
@@ -381,7 +472,8 @@ def scan_command(
             path=path,
             recursive=recursive,
             dry_run=dry_run,
-            format=format
+            format=format,
+            prune=prune,
         )
         typer.echo(result)
     except Exception as e:
